@@ -1,6 +1,7 @@
 package com.araztools.sumer;
 
 import com.araztools.sumer.bluetooth.SumerProtocol;
+import com.araztools.sumer.bluetooth.ScanSessionStateMachine;
 import com.araztools.sumer.data.local.DeviceHistoryEntity;
 import com.araztools.sumer.data.local.ScanEntity;
 import com.araztools.sumer.data.local.ScanSampleEntity;
@@ -61,6 +62,7 @@ public class MainActivity extends Activity {
   private DeviceHistoryStore deviceHistoryStore;
   private String currentDeviceName="",currentDeviceAddress="";
   private boolean scanCapacityWarningShown=false;
+  private final ScanSessionStateMachine scanSessionStateMachine=new ScanSessionStateMachine();
   private int bg(){return dark?Color.HSVToColor(new float[]{uiSpectrum,0.48f,Math.max(.035f,uiBrightness/1800f)}):0xffeef3f9;}
   private int panel(){return dark?0xff0b1730:0xffffffff;}
   private int panel2(){return dark?0xff102447:0xffe2eaf4;}
@@ -104,7 +106,22 @@ public class MainActivity extends Activity {
     bottom=row();bottom.setPadding(dp(8),dp(7),dp(8),dp(7));bottom.setBackground(shape(panel(),line()));bottom.setElevation(dp(8));root.addView(bottom,new LinearLayout.LayoutParams(-1,dp(60)));
     show(tab);
   }
+  private ScanSessionStateMachine.Mode modeForTab(String name){
+    if("MANUAL".equals(name))return ScanSessionStateMachine.Mode.MANUAL;
+    if("AUTOMATIC".equals(name))return ScanSessionStateMachine.Mode.AUTOMATIC;
+    return ScanSessionStateMachine.Mode.NONE;
+  }
   private void show(String name){
+    ScanSessionStateMachine.Mode nextMode=modeForTab(name);
+    ScanSessionStateMachine.ModeChangeResult modeChange=scanSessionStateMachine.selectMode(nextMode);
+    if(modeChange==ScanSessionStateMachine.ModeChangeResult.ABORTED_ACTIVE_SCAN){
+      if(matrixScanActive)abortMatrixScan();
+      else {scanSessionStateMachine.abortScan();autoRunning=false;}
+    }
+    if(nextMode!=ScanSessionStateMachine.Mode.AUTOMATIC&&autoRunning){
+      autoRunning=false;
+      scanSessionStateMachine.disarmAutomatic();
+    }
     tab=name;content.removeAllViews();bottom.removeAllViews();
     if(name.equals("HOME"))home();else if(name.equals("LIVE"))live();else if(name.equals("PIN"))pin();else if(name.equals("AUTOMATIC"))automatic();else if(name.equals("MANUAL"))manual();else if(name.equals("SETTINGS"))settings();else if(name.equals("DEVICE"))device();else if(name.equals("TERMINAL"))terminal();else if(name.equals("GALLERY"))gallery();
     boolean landscape=getResources().getDisplayMetrics().widthPixels>getResources().getDisplayMetrics().heightPixels;String[] names=landscape?new String[]{"LIVE","PIN","AUTOMATIC","MANUAL"}:new String[]{"HOME","LIVE","PIN","AUTOMATIC","MANUAL","SETTINGS"};
@@ -219,8 +236,24 @@ public class MainActivity extends Activity {
   }
 
   private void scanTestButton(){
-    Button test=btn(matrixScanActive?"■  "+tr("FINISH TEST SCAN")+" • "+activeScan.size()+" "+tr("VALUES"):"▶  "+tr("START TEST SCAN"));
-    test.setOnClickListener(v->{tap();if(matrixScanActive){finishMatrixScan();}else{startMatrixScan(tab.equals("MANUAL")?"MANUAL":"AUTOMATIC");toast("Test scan started. Enter values in zigzag order.");}show(tab);});content.addView(test);
+    boolean testActive=scanSessionStateMachine.isTestScan();
+    Button test=btn(testActive?"■  "+tr("FINISH TEST SCAN")+" • "+activeScan.size()+" "+tr("VALUES"):(matrixScanActive?"■  "+tr("SCAN IN PROGRESS"):"▶  "+tr("START TEST SCAN")));
+    test.setEnabled(testActive||!matrixScanActive);
+    test.setOnClickListener(v->{
+      tap();
+      if(testActive){
+        if(scanSessionStateMachine.finishTestScan())finishMatrixScan();
+      }else if(!matrixScanActive){
+        if(scanSessionStateMachine.beginTestScan()){
+          startMatrixScan(scanSessionStateMachine.getRecordingMode().name());
+          toast("Test scan started. Enter values in zigzag order.");
+        }else{
+          toast("Test scan is available only in MANUAL or AUTOMATIC mode.");
+        }
+      }
+      show(tab);
+    });
+    content.addView(test);
   }
   private EditText numberField(String hint,int value){EditText e=new EditText(this);e.setSingleLine(true);e.setInputType(2);e.setText(""+value);e.setHint(tr(hint));e.setTextColor(fg());e.setHintTextColor(muted());e.setBackground(shape(panel(),line()));pad(e,12);return e;}
   private void testDataInput(String title){
@@ -234,7 +267,7 @@ public class MainActivity extends Activity {
     content.addView(heading("AUTOMATIC SURVEY"));content.addView(txt("Automatic acquisition • zigzag path from the bottom-left corner.",12,muted()));galleryButton();stats();scanControls();scanTestButton();
     TextView state=txt(autoRunning?"●  "+tr("ACQUISITION ACTIVE"):"○  "+tr("READY"),17,autoRunning?0xff20c997:muted());state.setGravity(Gravity.CENTER);state.setBackground(shape(panel(),line()));
     LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,dp(72));p.topMargin=dp(12);content.addView(state,p);
-    Button b=btn(autoRunning?"■  STOP SESSION":"▶  START SESSION");b.setOnClickListener(v->{tap();if(!autoRunning){autoRunning=true;matrixScanActive=false;activeScan.clear();lastScan.clear();toast("Automatic session ready — waiting for scan marker");}else{if(matrixScanActive)finishMatrixScan();autoRunning=false;toast("Automatic scan session stopped");}show("AUTOMATIC");});content.addView(b);
+    Button b=btn(autoRunning?"■  STOP SESSION":"▶  START SESSION");b.setOnClickListener(v->{tap();if(!autoRunning){if(scanSessionStateMachine.armAutomatic()){autoRunning=true;matrixScanActive=false;activeScan.clear();lastScan.clear();toast("Automatic session ready — waiting for scan marker");}else{toast("Could not arm automatic session.");}}else{if(matrixScanActive)finishMatrixScan();autoRunning=false;scanSessionStateMachine.disarmAutomatic();toast("Automatic scan session stopped");}show("AUTOMATIC");});content.addView(b);
     testDataInput("MANUAL TEST DATA RECEIVER");
     scanVisualization();
     content.addView(txt("Test values enter the same display pipeline; no synthetic readings are generated automatically.",11,muted()));
@@ -437,7 +470,7 @@ public class MainActivity extends Activity {
   private void accept(int v){
     if(v<0||v>5000){toast("Value must be 0–5000");return;}
     last=v;min=Math.min(min,v);max=Math.max(max,v);
-    if(matrixScanActive){
+    if(matrixScanActive&&scanSessionStateMachine.isRecording()){
       int idx=activeScan.size();
       if(idx<scanRows*scanCols){
         activeScan.add(v);
@@ -459,14 +492,13 @@ public class MainActivity extends Activity {
     SumerProtocol.Message message=SumerProtocol.parseLine(raw);
     switch(message.type){
       case MATRIX_MARKER:
-        if(matrixScanActive){
+        ScanSessionStateMachine.MarkerAction action=scanSessionStateMachine.onMarker();
+        if(action==ScanSessionStateMachine.MarkerAction.STARTED){
+          startMatrixScan(scanSessionStateMachine.getRecordingMode().name());
+        }else if(action==ScanSessionStateMachine.MarkerAction.COMPLETED){
           finishMatrixScan();
-        }else if(tab.equals("MANUAL")){
-          startMatrixScan("MANUAL");
-        }else if(tab.equals("AUTOMATIC")&&autoRunning){
-          startMatrixScan("AUTOMATIC");
         }else{
-          addProtocolLog("IGNORED MATRIX MARKER OUTSIDE ACTIVE SCAN MODE");
+          addProtocolLog("IGNORED MATRIX MARKER OUTSIDE MANUAL OR ARMED AUTOMATIC SESSION");
           return;
         }
         if(tab.equals("MANUAL")||tab.equals("AUTOMATIC"))show(tab);
@@ -728,6 +760,7 @@ public class MainActivity extends Activity {
 
   private void finishMatrixScan(){
     if(!matrixScanActive)return;
+    scanSessionStateMachine.completeScan();
     matrixScanActive=false;
     // Automatic sessions remain armed between consecutive a...a scans.
     lastScan.clear();
@@ -741,6 +774,7 @@ public class MainActivity extends Activity {
 
   private void abortMatrixScan(){
     if(!matrixScanActive)return;
+    scanSessionStateMachine.abortScan();
     matrixScanActive=false;
     autoRunning=false;
     lastScan.clear();
