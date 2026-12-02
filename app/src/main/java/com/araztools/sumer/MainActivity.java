@@ -675,6 +675,8 @@ public class MainActivity extends Activity {
   private void disconnect(){
     reconnectEnabled=false;
     if(matrixScanActive)abortMatrixScan();
+    autoRunning=false;
+    scanSessionStateMachine.disarmAutomatic();
     if(deviceHistoryStore!=null&&!currentDeviceAddress.isEmpty()){
       deviceHistoryStore.record(currentDeviceName,currentDeviceAddress,baud,"USER_DISCONNECTED",false);
     }
